@@ -21,6 +21,10 @@ inputs:
     description: "explicit chart version; if empty and chartMode is empty, computed from git tags"
     required: false
     default: ""
+  fetchDepth:
+    description: "number of commits to fetch during checkout (0 for all history, 1 for shallow)"
+    required: false
+    default: "1"
 runs:
   using: composite
   steps:
@@ -30,7 +34,7 @@ runs:
     # ships the $/ syntax, remove this step and replace the local-path uses: below with $/compute-version.
     - name: Link sibling actions
       shell: bash
-      run: ln -sf "$GITHUB_ACTION_PATH/.." /home/runner/work/_actions/current
+      run: ln -sfn "$GITHUB_ACTION_PATH/.." /home/runner/work/_actions/current
 
     - name: Resolve chart version (GIT_TAG)
       if: inputs.chartMode == ''
@@ -42,7 +46,7 @@ runs:
     - name: Checkout
       uses: actions/checkout@v7
       with:
-        fetch-depth: 0
+        fetch-depth: ${{ inputs.fetchDepth }}
 
     - name: Helm tool installer
       uses: Azure/setup-helm@v5

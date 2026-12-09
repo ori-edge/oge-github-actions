@@ -36376,33 +36376,159 @@ function sanitizeBranchName(name) {
 
 
 
-/**
- * fetchSemverTags returns the semver tags of the repository, oldest first.
- *
- * Without a prefix, it returns the tags vX.Y.Z and X.Y.Z. With a prefix, such
- * as "tools/", it returns only the tags <prefix>vX.Y.Z. The two sets do not
- * overlap, so a repository can version a subdirectory on its own.
- */
-async function fetchSemverTags(octokit, owner, repo, prefix = "") {
-  checkTagPrefix(prefix);
+const TAG_PEEL_BATCH_SIZE = 10;
+const MAX_TAG_PEEL_DEPTH = 16;
+const MAX_PREFIXED_ANNOTATED_PEELS = 50;
+
+class EmptyRepositoryError extends Error {}
+
+async function peelAnnotatedTag(octokit, owner, repo, initialSha) {
+  let type = "tag";
+  let sha = initialSha;
+  const seen = new Set();
+
+  for (let depth = 0; depth < MAX_TAG_PEEL_DEPTH && type === "tag"; depth++) {
+    if (!sha) {
+      throw new Error("Malformed annotated tag object: missing target sha");
+    }
+    if (seen.has(sha)) return null;
+    seen.add(sha);
+    const { data } = await octokit.rest.git.getTag({ owner, repo, tag_sha: sha });
+    type = data?.object?.type;
+    sha = data?.object?.sha;
+  }
+
+  if (type === "commit" && sha) return sha;
+  if (type === "blob" || type === "tree") return null;
+  throw new Error(`Unable to peel annotated tag ${initialSha} to a commit (resolved type=${type})`);
+}
+
+async function fetchViaMatchingRefs(octokit, owner, repo, prefix, pattern, canListTags) {
+  const ref = prefix === "" ? "tags" : `tags/${prefix}`;
+  let data;
+  try {
+    ({ data } = await octokit.rest.git.listMatchingRefs({ owner, repo, ref }));
+  } catch (err) {
+    if (err?.status === 409) {
+      throw new EmptyRepositoryError(err.message);
+    }
+    throw err;
+  }
+  if (!Array.isArray(data)) {
+    throw new Error("Unexpected response from git.listMatchingRefs");
+  }
+
+  const semver = [];
+  const annotated = [];
+  for (const entry of data) {
+    if (typeof entry?.ref !== "string" || !entry.ref.startsWith("refs/tags/")) continue;
+    const name = entry.ref.slice("refs/tags/".length);
+    if (!pattern.test(name)) continue;
+
+    const obj = entry.object;
+    if (!obj?.type || !obj.sha) {
+      throw new Error(`Malformed tag ref ${entry.ref}: missing object metadata`);
+    }
+    if (obj.type === "commit") {
+      semver.push({ name, sha: obj.sha });
+    } else if (obj.type === "tag") {
+      annotated.push({ name, sha: obj.sha });
+    } else if (obj.type !== "blob" && obj.type !== "tree") {
+      throw new Error(`Unexpected tag ref target type ${obj.type} for ${entry.ref}`);
+    }
+  }
+
+  if (annotated.length > 0) {
+    // Avoid N+1 getTag fan-out when peeling would cost more requests than repos.listTags.
+    const peelLimit = prefix === ""
+      ? Math.ceil(data.length / 100)
+      : MAX_PREFIXED_ANNOTATED_PEELS;
+    if (canListTags && annotated.length > peelLimit) {
+      throw new Error(
+        `Annotated tag peel count (${annotated.length}) exceeds listTags threshold (${peelLimit})`,
+      );
+    }
+    if (typeof octokit.rest?.git?.getTag !== "function") {
+      throw new Error("git.getTag is unavailable to dereference annotated tags");
+    }
+  }
+
+  for (let i = 0; i < annotated.length; i += TAG_PEEL_BATCH_SIZE) {
+    const batch = annotated.slice(i, i + TAG_PEEL_BATCH_SIZE);
+    const peeled = await Promise.all(
+      batch.map(async (item) => ({
+        name: item.name,
+        sha: await peelAnnotatedTag(octokit, owner, repo, item.sha),
+      })),
+    );
+    for (const item of peeled) {
+      if (item.sha) semver.push(item);
+    }
+  }
+
+  return semver;
+}
+
+async function fetchViaListTags(octokit, owner, repo, pattern) {
   const tags = await octokit.paginate(octokit.rest.repos.listTags, {
     owner,
     repo,
     per_page: 100,
   });
+  return tags
+    .filter((t) => pattern.test(t.name))
+    .map((t) => ({ name: t.name, sha: t.commit.sha }));
+}
 
+/**
+ * fetchSemverTags returns all semver tags of the repository, oldest first.
+ *
+ * Without a prefix, it returns the tags vX.Y.Z and X.Y.Z. With a prefix, such
+ * as "tools/", it returns only the tags <prefix>vX.Y.Z. The two sets do not
+ * overlap, so a repository can version a subdirectory on its own.
+ *
+ * Uses git.listMatchingRefs to fetch all matching tag refs in a single REST
+ * call (peeling annotated tags on demand via git.getTag when cheaper than
+ * pagination), and falls back to paginated repos.listTags when listMatchingRefs
+ * is unavailable, fails, or would require excessive tag peeling.
+ */
+async function fetchSemverTags(octokit, owner, repo, prefix = "") {
+  checkTagPrefix(prefix);
   const pattern = prefix === ""
     ? /^v?\d+\.\d+\.\d+$/
     : new RegExp(`^${escapeRegExp(prefix)}v\\d+\\.\\d+\\.\\d+$`);
-  const semver = tags.filter((t) => pattern.test(t.name));
+
+  let semver;
+  const canMatchRefs = typeof octokit.rest?.git?.listMatchingRefs === "function";
+  const canListTags = typeof octokit.paginate === "function" && Boolean(octokit.rest?.repos?.listTags);
+
+  if (canMatchRefs) {
+    try {
+      semver = await fetchViaMatchingRefs(octokit, owner, repo, prefix, pattern, canListTags);
+    } catch (err) {
+      if (err instanceof EmptyRepositoryError) {
+        return [];
+      }
+      if (!canListTags) throw err;
+      semver = await fetchViaListTags(octokit, owner, repo, pattern);
+    }
+  } else {
+    semver = await fetchViaListTags(octokit, owner, repo, pattern);
+  }
 
   semver.sort((a, b) => {
     const av = parseVersion(a.name);
     const bv = parseVersion(b.name);
-    return av.major - bv.major || av.minor - bv.minor || av.patch - bv.patch;
+    // Deterministic tie-breaker puts vX.Y.Z before bare X.Y.Z (matching repos.listTags).
+    return (
+      av.major - bv.major ||
+      av.minor - bv.minor ||
+      av.patch - bv.patch ||
+      (a.name < b.name ? 1 : a.name > b.name ? -1 : 0)
+    );
   });
 
-  return semver.map((t) => ({ name: t.name, sha: t.commit.sha }));
+  return semver;
 }
 
 function escapeRegExp(s) {
