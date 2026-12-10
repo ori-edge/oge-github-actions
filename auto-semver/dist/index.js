@@ -36465,6 +36465,7 @@ async function fetchSemverTags(octokit, owner, repo, prefix = "") {
         return [];
       }
       if (!canListTags) throw err;
+      console.warn(`fetchSemverTags: listMatchingRefs failed (${err?.message || err}); falling back to repos.listTags`);
       semver = await fetchViaListTags(octokit, owner, repo, pattern);
     }
   } else {
