@@ -29,3 +29,26 @@ jobs:
           tags: ${{ steps.semver.outputs.tag }}
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Create the release
+        # The usage section goes above the notes that GitHub generates.
+        if: steps.semver.outputs.tag != ''
+        run: |
+          cat > "${RUNNER_TEMP}/notes.md" <<NOTES
+          ## Usage
+
+          Pin each action to this tag:
+
+          \`\`\`yaml
+          - uses: ori-edge/oge-github-actions/<action>@${TAG}
+          \`\`\`
+          NOTES
+          gh release create "${TAG}" \
+            --repo "${{ github.repository }}" \
+            --title "${TAG}" \
+            --verify-tag \
+            --notes-file "${RUNNER_TEMP}/notes.md" \
+            --generate-notes
+        env:
+          TAG: ${{ steps.semver.outputs.tag }}
+          GH_TOKEN: ${{ github.token }}
