@@ -32,8 +32,15 @@ jobs:
 
       - name: Create the release
         # The usage section goes above the notes that GitHub generates.
-        if: steps.semver.outputs.tag != ''
+        # A rerun after the tag step finds HEAD tagged: auto-semver then gives
+        # the version but no tag. So use the version, and skip a release that
+        # exists.
+        if: steps.semver.outputs.version != ''
         run: |
+          if gh release view "${TAG}" --repo "${{ github.repository }}" >/dev/null 2>&1; then
+            echo "Release ${TAG} exists. Nothing to do."
+            exit 0
+          fi
           cat > "${RUNNER_TEMP}/notes.md" <<NOTES
           ## Usage
 
@@ -50,5 +57,5 @@ jobs:
             --notes-file "${RUNNER_TEMP}/notes.md" \
             --generate-notes
         env:
-          TAG: ${{ steps.semver.outputs.tag }}
+          TAG: v${{ steps.semver.outputs.version }}
           GH_TOKEN: ${{ github.token }}
