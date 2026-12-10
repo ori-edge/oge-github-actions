@@ -171,15 +171,18 @@ The image is always pushed with two tags: the resolved version and the current b
 |-----------------|----------|-------------------------|------------------------------------------------------------------------------------------------------|
 | buildArgs       | false    |                         | docker build args (see --build-arg in docker docs)                                                   |
 | buildContext    | false    | .                       | docker build context                                                                                 |
+| cacheFrom       | false    |                         | Buildx `cache-from` specification(s) (newline-separated, e.g. `type=registry,ref=...`)               |
+| cacheTo         | false    |                         | Buildx `cache-to` specification(s) (newline-separated, e.g. `type=registry,ref=...,mode=max`)        |
 | chartPath       | false    |                         | path to `Chart.yaml`; required when `dockerImageMode` is `chart_ref`                                |
 | dockerFile      | false    |                         | path to the Dockerfile                                                                               |
 | dockerImageMode | false    |                         | `chart_ref` — read version from `Chart.yaml`; `branch_ref` — use branch name; empty — git tags     |
 | dockerRegistry  | false    | quay.io                 | name of the docker registry                                                                          |
 | dockerRepo      | false    | oriedge                 | name of the docker repository                                                                        |
+| fetchDepth      | false    | 1                       | number of commits to fetch during checkout (`0` for full history, `1` for shallow)                   |
 | imageName       | true     |                         | name of the docker image to be built                                                                 |
 | imageVersion    | false    |                         | explicit image version; takes precedence over all other version resolution                           |
 | platforms       | false    | linux/amd64,linux/arm64 | comma-separated list of platforms to build for                                                       |
-| push            | false    | true                    | `'true'` to push the image to the registry                                                           |
+| push            | false    | true                    | `'true'` to push the image to the registry (registry login also runs for cache inputs when creds exist) |
 
 #### env vars (pass as env: on the step)
 
@@ -245,6 +248,7 @@ otherwise discovered from git tags.
 | chartsPath     | false    | ./charts/* | path to chart files (including glob pattern)                                                      |
 | chartMode      | false    |            | `chart_ref` — read version from each chart's own `Chart.yaml`; empty — use `chartVersion` or git tags |
 | chartVersion   | false    |            | explicit chart version; if empty and `chartMode` is empty, computed from git tags                 |
+| fetchDepth     | false    | 1          | number of commits to fetch during checkout (`0` for full history, `1` for shallow)                |
 | gcpDestination | true     |            | GCP directory where the packaged chart will be uploaded                                           |
 
 #### env vars (pass as env: on the step)

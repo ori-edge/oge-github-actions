@@ -3,7 +3,7 @@ description: >
   Checks out the caller's repo, computes the image version from git tags, Chart.yaml,
   or branch name (or uses the explicit imageVersion input), then builds and optionally
   pushes a multi-arch Docker image. Pass REGISTRY_USERNAME and REGISTRY_PASSWORD as
-  env vars on the step when push is true.
+  env vars on the step when push is true or when using private registry caches.
 inputs:
   buildArgs:
     description: "docker build args (see --build-arg in docker docs)"
@@ -12,6 +12,14 @@ inputs:
   buildContext:
     description: "docker build context (relative to repo root)"
     default: "."
+    required: false
+  cacheFrom:
+    description: "Buildx cache-from specification(s) (newline-separated, e.g. type=registry,ref=...)"
+    default: ""
+    required: false
+  cacheTo:
+    description: "Buildx cache-to specification(s) (newline-separated, e.g. type=registry,ref=...,mode=max)"
+    default: ""
     required: false
   chartPath:
     description: "helm Chart.yaml path (used by dockerImageMode 'chart_ref')"
@@ -33,6 +41,10 @@ inputs:
     description: "name of the docker repository"
     required: false
     default: "oriedge"
+  fetchDepth:
+    description: "number of commits to fetch during checkout (0 for all history, 1 for shallow)"
+    default: "1"
+    required: false
   imageName:
     description: "name of the docker image ({repo}/{name}:{version})"
     required: true
@@ -54,20 +66,59 @@ runs:
     - name: Checkout
       uses: actions/checkout@v7
       with:
-        fetch-depth: 0
+        fetch-depth: ${{ inputs.fetchDepth }}
 
     - name: Link sibling actions
       shell: bash
-      run: ln -sf "$GITHUB_ACTION_PATH/.." /home/runner/work/_actions/current
+      run: ln -sfn "$GITHUB_ACTION_PATH/.." /home/runner/work/_actions/current
+
+    - name: Check if QEMU emulation is required
+      id: qemu
+      shell: bash
+      env:
+        PLATFORMS: ${{ inputs.platforms }}
+        RUNNER_ARCH: ${{ runner.arch }}
+      run: |
+        native=""
+        case "$RUNNER_ARCH" in
+          X64) native="linux/amd64" ;;
+          ARM64) native="linux/arm64" ;;
+        esac
+        needed=false
+        count=0
+        while IFS= read -r entry; do
+          entry="${entry#"${entry%%[![:space:]]*}"}"
+          entry="${entry%"${entry##*[![:space:]]}"}"
+          [ -n "$entry" ] || continue
+          count=$((count + 1))
+          if [ -z "$native" ]; then
+            needed=true
+            break
+          fi
+          if [ "$entry" != "$native" ] && ! { [ "$native" = "linux/arm64" ] && [ "$entry" = "linux/arm64/v8" ]; }; then
+            needed=true
+            break
+          fi
+        done < <(printf '%s\n' "$PLATFORMS" | tr ',' '\n')
+        if [ "$count" -eq 0 ]; then
+          needed=true
+        fi
+        echo "needed=${needed}" >> "$GITHUB_OUTPUT"
 
     - name: Set up QEMU
+      if: steps.qemu.outputs.needed == 'true'
       uses: docker/setup-qemu-action@v4
+      with:
+        cache-image: false
 
     - name: Set up Docker Buildx
       uses: docker/setup-buildx-action@v4
 
     - name: Login to docker registry
-      if: inputs.push == 'true'
+      if: >-
+        inputs.push == 'true' ||
+        ((inputs.cacheFrom != '' || inputs.cacheTo != '') &&
+        env.REGISTRY_USERNAME != '' && env.REGISTRY_PASSWORD != '')
       uses: docker/login-action@v4
       with:
         registry: ${{ inputs.dockerRegistry }}
@@ -146,6 +197,8 @@ runs:
         context: ${{ inputs.buildContext }}
         file: ${{ inputs.dockerFile }}
         build-args: ${{ env.BUILD_ARGS }}
+        cache-from: ${{ inputs.cacheFrom }}
+        cache-to: ${{ inputs.cacheTo }}
         platforms: ${{ inputs.platforms }}
         push: ${{ inputs.push }}
         tags: ${{ env.DOCKER_TAGS }}

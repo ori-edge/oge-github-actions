@@ -477,6 +477,168 @@ describe("fetchSemverTags", () => {
   it("rejects a prefix that does not end in /", async () => {
     await assert.rejects(fetchSemverTags(octokit, O, R, "tools-"), /tag-prefix must end in "\/"/);
   });
+
+  it("uses git.listMatchingRefs, peels multi-layer annotated tags, breaks dual-tag ties, and keeps full history", async () => {
+    const calls = [];
+    const tagObjects = {
+      "tag-1": { type: "commit", sha: "sha-1.2.0" },
+      "tag-layer-1": { type: "tag", sha: "tag-layer-2" },
+      "tag-layer-2": { type: "tag", sha: "tag-layer-3" },
+      "tag-layer-3": { type: "commit", sha: "sha-2.0.0" },
+      "tag-blob": { type: "blob", sha: "blob-sha" },
+    };
+    const matchOctokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async ({ ref }) => {
+            calls.push(ref);
+            if (ref === "tags/tools/") {
+              return {
+                data: [
+                  { ref: "refs/tags/tools/v0.10.0", object: { type: "tag", sha: "tag-1" } },
+                  { ref: "refs/tags/tools/v0.2.0", object: { type: "commit", sha: "sha-0.2.0" } },
+                  { ref: "refs/tags/tools/0.3.0", object: { type: "commit", sha: "sha-ignored" } },
+                  { ref: "refs/tags/tools/v0.1.0", object: { type: "tag", sha: "tag-blob" } },
+                ],
+              };
+            }
+            // Simulate 100 maintenance 1.x tags plus an older v2.0.0 (3-layer annotated)
+            // and dual-tagged 1.2.0 arriving before v1.2.0.
+            const refs = [
+              { ref: "refs/tags/1.2.0", object: { type: "commit", sha: "sha-1.2.0" } },
+              { ref: "refs/tags/v1.2.0", object: { type: "tag", sha: "tag-1" } },
+              { ref: "refs/tags/v2.0.0", object: { type: "tag", sha: "tag-layer-1" } },
+              { ref: "refs/tags/legacy/v9.9.9", object: { type: "commit", sha: "sha-legacy" } },
+            ];
+            for (let i = 1; i <= 100; i++) {
+              refs.push({ ref: `refs/tags/v1.0.${i}`, object: { type: "commit", sha: `sha-1.0.${i}` } });
+            }
+            return { data: refs };
+          },
+          getTag: async ({ tag_sha }) => ({ data: { object: tagObjects[tag_sha] } }),
+        },
+      },
+    };
+
+    const prefixed = await fetchSemverTags(matchOctokit, O, R, "tools/");
+    assert.deepEqual(calls, ["tags/tools/"]);
+    assert.deepEqual(prefixed, [
+      { name: "tools/v0.2.0", sha: "sha-0.2.0" },
+      { name: "tools/v0.10.0", sha: "sha-1.2.0" },
+    ]);
+
+    calls.length = 0;
+    const all = await fetchSemverTags(matchOctokit, O, R);
+    assert.deepEqual(calls, ["tags"]);
+    assert.equal(all.length, 103);
+    // v1.2.0 sorts before bare 1.2.0 regardless of API return order.
+    const idxV = all.findIndex((t) => t.name === "v1.2.0");
+    const idxBare = all.findIndex((t) => t.name === "1.2.0");
+    assert.equal(idxV + 1, idxBare);
+    // Highest semver is v2.0.0 peeled through 3 annotated tag layers.
+    assert.deepEqual(all[all.length - 1], { name: "v2.0.0", sha: "sha-2.0.0" });
+  });
+
+  it("falls back to repos.listTags on listMatchingRefs error or malformed response, and handles empty 409 repo", async () => {
+    const emptyOctokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async () => {
+            const err = new Error("Git Repository is empty.");
+            err.status = 409;
+            throw err;
+          },
+        },
+        repos: { listTags: "listTags" },
+      },
+      paginate: async () => {
+        throw new Error("should not call listTags on 409 empty repo");
+      },
+    };
+    assert.deepEqual(await fetchSemverTags(emptyOctokit, O, R), []);
+
+    const fallbackOctokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async () => ({ data: null }),
+        },
+        repos: { listTags: "listTags" },
+      },
+      paginate: async () => [
+        { name: "1.0.0", commit: { sha: "sha-1" } },
+        { name: "v1.0.0", commit: { sha: "sha-1" } },
+      ],
+    };
+    assert.deepEqual(await fetchSemverTags(fallbackOctokit, O, R), [
+      { name: "v1.0.0", sha: "sha-1" },
+      { name: "1.0.0", sha: "sha-1" },
+    ]);
+
+    // Falls back to repos.listTags when peeling annotated tags would cost more requests.
+    let getTagCalled = false;
+    const annotatedHeavyOctokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async () => ({
+            data: [
+              { ref: "refs/tags/v1.0.0", object: { type: "tag", sha: "t1" } },
+              { ref: "refs/tags/v1.0.1", object: { type: "tag", sha: "t2" } },
+            ],
+          }),
+          getTag: async () => {
+            getTagCalled = true;
+            throw new Error("should not call getTag when above threshold");
+          },
+        },
+        repos: { listTags: "listTags" },
+      },
+      paginate: async () => [
+        { name: "v1.0.1", commit: { sha: "sha-1.0.1" } },
+        { name: "v1.0.0", commit: { sha: "sha-1.0.0" } },
+      ],
+    };
+    assert.deepEqual(await fetchSemverTags(annotatedHeavyOctokit, O, R), [
+      { name: "v1.0.0", sha: "sha-1.0.0" },
+      { name: "v1.0.1", sha: "sha-1.0.1" },
+    ]);
+    assert.equal(getTagCalled, false);
+
+    // Falls back to repos.listTags on malformed ref object or 409 during getTag peeling.
+    const malformedRefOctokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async () => ({
+            data: [{ ref: "refs/tags/v2.0.0", object: null }],
+          }),
+        },
+        repos: { listTags: "listTags" },
+      },
+      paginate: async () => [{ name: "v2.0.0", commit: { sha: "sha-2.0.0" } }],
+    };
+    assert.deepEqual(await fetchSemverTags(malformedRefOctokit, O, R), [
+      { name: "v2.0.0", sha: "sha-2.0.0" },
+    ]);
+
+    const peel409Octokit = {
+      rest: {
+        git: {
+          listMatchingRefs: async () => ({
+            data: [{ ref: "refs/tags/v2.0.0", object: { type: "tag", sha: "t2" } }],
+          }),
+          getTag: async () => {
+            const err = new Error("Conflict");
+            err.status = 409;
+            throw err;
+          },
+        },
+        repos: { listTags: "listTags" },
+      },
+      paginate: async () => [{ name: "v2.0.0", commit: { sha: "sha-2.0.0" } }],
+    };
+    assert.deepEqual(await fetchSemverTags(peel409Octokit, O, R), [
+      { name: "v2.0.0", sha: "sha-2.0.0" },
+    ]);
+  });
 });
 
 // ── github-api.js: parsePaths, touchesPaths ───────────────────────────────────
